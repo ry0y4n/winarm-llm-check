@@ -1,0 +1,193 @@
+name: winarm-llm-check
+
+# Windows 11 on Arm (GitHub-hosted windows-11-arm runner, CPU only):
+# can the official llama.cpp Arm64 build and Ollama's Arm64 build load and run
+# Inkling 2 Mini, Gemma 4 31B and Qwen3.8-27B?
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  LLAMA_TAG: b12939
+  OLLAMA_TAG: v0.40.19
+
+jobs:
+  probe:
+    runs-on: windows-11-arm
+    steps:
+      - name: System info
+        shell: pwsh
+        run: |
+          "PROCESSOR_ARCHITECTURE=$env:PROCESSOR_ARCHITECTURE"
+          Get-CimInstance Win32_OperatingSystem | Format-List Caption, Version, OSArchitecture, @{n='RAM_GB';e={[math]::Round($_.TotalVisibleMemorySize/1MB,1)}}, @{n='FreeRAM_GB';e={[math]::Round($_.FreePhysicalMemory/1MB,1)}}
+          Get-CimInstance Win32_Processor | Format-List Name, NumberOfCores, NumberOfLogicalProcessors
+          Get-PSDrive -PSProvider FileSystem | Format-Table Name, @{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}}, @{n='UsedGB';e={[math]::Round($_.Used/1GB,1)}}
+
+  llama:
+    runs-on: windows-11-arm
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: inkling-2-mini-UD-Q2_K_XL
+            url: https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-Q2_K_XL.gguf
+            kwargs: '{"reasoning_effort": "low"}'
+          - name: inkling-2-mini-IQ4_NL-ggml-org
+            url: https://huggingface.co/ggml-org/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-IQ4_NL.gguf
+            kwargs: '{"reasoning_effort": "low"}'
+          - name: gemma-4-31b-UD-Q2_K_XL
+            url: https://huggingface.co/unsloth/gemma-4-31B-it-GGUF/resolve/main/gemma-4-31B-it-UD-Q2_K_XL.gguf
+            kwargs: '{}'
+          - name: qwen3.8-27b-UD-Q2_K_XL
+            url: https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/resolve/main/Qwen3.8-27B-UD-Q2_K_XL.gguf
+            kwargs: '{"enable_thinking": false}'
+    name: llama (${{ matrix.name }})
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download llama.cpp (win-cpu-arm64)
+        shell: pwsh
+        run: |
+          $u = "https://github.com/ggml-org/llama.cpp/releases/download/$env:LLAMA_TAG/llama-$env:LLAMA_TAG-bin-win-cpu-arm64.zip"
+          curl.exe -sSL --fail -o llama.zip $u
+          Expand-Archive llama.zip -DestinationPath llama
+          $exe = (Get-ChildItem llama -Recurse -Filter llama-server.exe | Select-Object -First 1).FullName
+          "llama-server: $exe"
+          & $exe --version 2>&1
+
+      - name: Download model
+        shell: pwsh
+        run: |
+          Get-PSDrive -PSProvider FileSystem | Format-Table Name, @{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}}
+          New-Item -ItemType Directory -Force models | Out-Null
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          curl.exe -sSL --fail -o models\model.gguf "${{ matrix.url }}"
+          "download: $([math]::Round($sw.Elapsed.TotalSeconds)) s, size: $([math]::Round((Get-Item models\model.gguf).Length/1GB,2)) GB"
+
+      - name: Load with llama-server and ask in Japanese
+        shell: pwsh
+        run: |
+          $exe = (Get-ChildItem llama -Recurse -Filter llama-server.exe | Select-Object -First 1).FullName
+          $srvArgs = @('-m','models\model.gguf','-c','8192','--port','8080','-t','4','--jinja')
+          $p = Start-Process -FilePath $exe -ArgumentList $srvArgs -RedirectStandardOutput server.out.log -RedirectStandardError server.err.log -PassThru -NoNewWindow
+          $ok = $false
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          for ($i = 0; $i -lt 180; $i++) {
+            Start-Sleep 10
+            if ($p.HasExited) { break }
+            try { $h = Invoke-RestMethod http://127.0.0.1:8080/health -TimeoutSec 5; if ($h.status -eq 'ok') { $ok = $true; break } } catch {}
+          }
+          "server ready: $ok after $([math]::Round($sw.Elapsed.TotalSeconds)) s (exited: $($p.HasExited))"
+          "--- model info from server log ---"
+          Get-Content server.err.log, server.out.log -ErrorAction SilentlyContinue | Select-String -Pattern 'arch|model type|file type|n_ctx|system_info|error|unknown|failed' | Select-Object -First 40
+          if (-not $ok) { "--- server log tail ---"; Get-Content server.err.log -Tail 80; exit 1 }
+
+          $prompt = Get-Content prompt.txt -Raw -Encoding utf8
+          $body = @{
+            messages = @(@{ role = 'user'; content = $prompt })
+            max_tokens = 800
+            temperature = 0
+            chat_template_kwargs = ('${{ matrix.kwargs }}' | ConvertFrom-Json -AsHashtable)
+          } | ConvertTo-Json -Depth 8
+          $sw.Restart()
+          $r = Invoke-RestMethod http://127.0.0.1:8080/v1/chat/completions -Method Post -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($body)) -TimeoutSec 7200
+          "request: $([math]::Round($sw.Elapsed.TotalSeconds)) s"
+          $r | ConvertTo-Json -Depth 10 | Out-File -Encoding utf8 response.json
+          $m = $r.choices[0].message
+          $t = $r.timings
+          $summary = @(
+            "## ${{ matrix.name }}",
+            "",
+            "- llama.cpp: $env:LLAMA_TAG (win-cpu-arm64), runner arch: $env:PROCESSOR_ARCHITECTURE",
+            "- finish_reason: $($r.choices[0].finish_reason)",
+            "- prompt: $($t.prompt_n) tokens at $([math]::Round($t.prompt_per_second,2)) tok/s",
+            "- generation: $($t.predicted_n) tokens at $([math]::Round($t.predicted_per_second,2)) tok/s",
+            "",
+            "### reasoning_content",
+            "",
+            '```',
+            "$($m.reasoning_content)",
+            '```',
+            "",
+            "### content",
+            "",
+            '```',
+            "$($m.content)",
+            '```'
+          ) -join "`n"
+          $summary | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          $summary
+          Stop-Process -Id $p.Id -ErrorAction SilentlyContinue
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: llama-${{ matrix.name }}
+          path: |
+            server.out.log
+            server.err.log
+            response.json
+          if-no-files-found: ignore
+
+  ollama-inkling:
+    runs-on: windows-11-arm
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Ollama (windows-arm64)
+        shell: pwsh
+        run: |
+          curl.exe -sSL --fail -o ollama.zip "https://github.com/ollama/ollama/releases/download/$env:OLLAMA_TAG/ollama-windows-arm64.zip"
+          Expand-Archive ollama.zip -DestinationPath ollama
+          Get-ChildItem ollama -Recurse -Filter ollama.exe | Select-Object -ExpandProperty FullName
+
+      - name: Pull and run inkling-2-mini
+        shell: pwsh
+        run: |
+          $exe = (Get-ChildItem ollama -Recurse -Filter ollama.exe | Select-Object -First 1).FullName
+          $env:OLLAMA_MODELS = "$PWD\ollama-models"
+          $p = Start-Process -FilePath $exe -ArgumentList 'serve' -RedirectStandardOutput ollama.out.log -RedirectStandardError ollama.err.log -PassThru -NoNewWindow
+          Start-Sleep 15
+          & $exe --version 2>&1
+          Get-PSDrive -PSProvider FileSystem | Format-Table Name, @{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}}
+          "--- pull ---"
+          & $exe pull inkling-2-mini *> pull.log
+          "pull exit code: $LASTEXITCODE"
+          Get-Content pull.log -Tail 15
+          "--- show ---"
+          & $exe show inkling-2-mini 2>&1
+          "--- chat ---"
+          $prompt = Get-Content prompt.txt -Raw -Encoding utf8
+          $body = @{ model = 'inkling-2-mini'; messages = @(@{ role = 'user'; content = $prompt }); stream = $false; options = @{ num_predict = 800; temperature = 0 } } | ConvertTo-Json -Depth 6
+          try {
+            $r = Invoke-RestMethod http://127.0.0.1:11434/api/chat -Method Post -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($body)) -TimeoutSec 7200
+            $r | ConvertTo-Json -Depth 8 | Out-File -Encoding utf8 ollama-response.json
+            $s = "## ollama inkling-2-mini ($env:OLLAMA_TAG, windows-arm64)`n`n- eval: $($r.eval_count) tokens in $([math]::Round($r.eval_duration/1e9,1)) s`n`n``````n$($r.message.thinking)`n``````n`n``````n$($r.message.content)`n``````"
+          } catch {
+            $s = "## ollama inkling-2-mini ($env:OLLAMA_TAG, windows-arm64)`n`nchat failed: $($_.Exception.Message)`n`n``````n$($_.ErrorDetails.Message)`n``````"
+          }
+          $s | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          $s
+          "--- server log (filtered) ---"
+          Get-Content ollama.err.log, ollama.out.log -ErrorAction SilentlyContinue | Select-String -Pattern 'inkling|arch|unsupported|not supported|error|library=|memory' | Select-Object -Last 40
+          Stop-Process -Id $p.Id -ErrorAction SilentlyContinue
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ollama-inkling
+          path: |
+            ollama.out.log
+            ollama.err.log
+            pull.log
+            ollama-response.json
+          if-no-files-found: ignore
