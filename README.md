@@ -10,3 +10,7 @@ The prompt (`prompt.txt`) is a short fictional memo in Japanese: summarize it, l
 GPU (CUDA on Windows on Arm) is out of scope: the runner has no GPU.
 
 Results are in each workflow run's summary and artifacts.
+
+## gpu-arm/: Arm CPU + NVIDIA GPU (Linux, e.g. GH200)
+
+`bash gpu-arm/run.sh` builds llama.cpp with CUDA, loads Inkling 2 Mini, Gemma 4 31B and Qwen3.8-27B (4-bit and 8-bit) fully on the GPU, and runs a small Japanese task set (fictional bakery chain: memo summary, numbers in a table, a long document, strict JSON, rewrite). Results go to `gpu-arm/results/` and `gpu-arm/results.tgz`.
